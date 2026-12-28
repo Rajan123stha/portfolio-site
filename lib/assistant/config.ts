@@ -7,11 +7,12 @@ import "server-only";
  * and asking `env` would demand a database URL just to decide whether to render
  * a chat button. A missing or unrecognised configuration simply means "off".
  *
- *   AI_PROVIDER   gemini (default) | openai-compatible
- *   AI_API_KEY    the provider's key (GEMINI_API_KEY also works for Gemini)
- *   AI_MODEL      optional for Gemini, required for openai-compatible
- *   AI_BASE_URL   required for openai-compatible, e.g. https://api.groq.com/openai/v1;
- *                 optional for Gemini (a proxy in front of the v1beta API)
+ *   AI_PROVIDER         gemini (default) | openai-compatible
+ *   AI_API_KEY          the provider's key (GEMINI_API_KEY also works for Gemini)
+ *   AI_MODEL            optional for Gemini, required for openai-compatible
+ *   AI_FALLBACK_MODELS  optional comma-separated fallback model IDs
+ *   AI_BASE_URL         required for openai-compatible, e.g. https://api.groq.com/openai/v1;
+ *                       optional for Gemini (a proxy in front of the v1beta API)
  *
  * Spend and abuse controls (all optional; defaults suit a free tier):
  *   AI_DAILY_LIMIT        answers per UTC day, whole site          (200)
@@ -26,18 +27,47 @@ export type ProviderId = "gemini" | "openai-compatible";
 export type AssistantConfig = {
   provider: ProviderId;
   apiKey: string;
+  /** Primary model (kept for backwards compatibility with existing callers). */
   model: string;
+  /** Ordered list starting with `model`, followed by deduplicated fallbacks. */
+  models: string[];
   baseUrl: string | null;
   /** Human label for the admin panel and the widget footer. */
   label: string;
 };
 
-/** Used when `AI_MODEL` is unset; any Flash model your key can use works. */
-const DEFAULT_GEMINI_MODEL = "gemini-3.6-flash";
+/** Used when `AI_MODEL` is unset; any Flash/Flash-Lite model your key can use works. */
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+
+/**
+ * Free-tier Gemini fallback chain ordered by lowest overload / highest availability.
+ * If the primary model returns 503/529/429, your caller should try the next entry.
+ */
+const DEFAULT_GEMINI_FALLBACKS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+];
+
+function buildModelChain(
+  primary: string,
+  envFallbacks: string | undefined,
+  defaultFallbacks: string[]
+): string[] {
+  const custom = (envFallbacks ?? "")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  // Preserve order and deduplicate: primary -> AI_FALLBACK_MODELS -> defaults
+  return Array.from(new Set([primary, ...custom, ...defaultFallbacks]));
+}
 
 export function getAssistantConfig(): AssistantConfig | null {
   const provider = (process.env.AI_PROVIDER?.trim() || "gemini") as ProviderId;
   const model = process.env.AI_MODEL?.trim();
+  const fallbackEnv = process.env.AI_FALLBACK_MODELS;
 
   if (provider === "gemini") {
     const apiKey =
@@ -45,10 +75,17 @@ export function getAssistantConfig(): AssistantConfig | null {
     if (!apiKey) return null;
 
     const resolved = model || DEFAULT_GEMINI_MODEL;
+    const models = buildModelChain(
+      resolved,
+      fallbackEnv,
+      DEFAULT_GEMINI_FALLBACKS
+    );
+
     return {
       provider,
       apiKey,
       model: resolved,
+      models,
       // Optional override, for routing through a proxy or gateway.
       baseUrl: process.env.AI_BASE_URL?.trim().replace(/\/+$/, "") || null,
       label: `Gemini · ${resolved}`,
@@ -68,7 +105,15 @@ export function getAssistantConfig(): AssistantConfig | null {
       return null;
     }
 
-    return { provider, apiKey, model, baseUrl, label: `${host} · ${model}` };
+    const models = buildModelChain(model, fallbackEnv, []);
+    return {
+      provider,
+      apiKey,
+      model,
+      models,
+      baseUrl,
+      label: `${host} · ${model}`,
+    };
   }
 
   return null;
@@ -80,17 +125,6 @@ export function isAssistantConfigured(): boolean {
 
 /**
  * Abuse and spend ceilings.
- *
- * Two kinds of limit, doing different jobs:
- *
- * - **Per visitor** (minute / hour / day) keeps one person or one script from
- *   using everything. These key on the client IP, which a determined attacker
- *   can rotate — so they are about fairness, not the spend ceiling.
- * - **Site-wide** (answers per minute and per day, tokens per day) is the real
- *   ceiling: no matter how many identities an attacker has, the provider is
- *   never asked for more than this. The per-minute cap also keeps the site
- *   under the provider's own rate limit, so visitors see a polite "busy"
- *   instead of provider errors.
  *
  * Defaults sit under typical Gemini free-tier quotas.
  */
