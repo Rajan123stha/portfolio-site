@@ -218,35 +218,71 @@ export async function POST(request: NextRequest) {
   const abort = new AbortController();
   request.signal.addEventListener("abort", () => abort.abort());
   let watchdog = setTimeout(() => abort.abort(), ASSISTANT_LIMITS.firstChunkTimeoutMs);
-  const heardFromProvider = () => {
+  const resetWatchdog = (ms: number) => {
     clearTimeout(watchdog);
-    watchdog = setTimeout(() => abort.abort(), ASSISTANT_LIMITS.idleTimeoutMs);
+    watchdog = setTimeout(() => abort.abort(), ms);
   };
+  const heardFromProvider = () => resetWatchdog(ASSISTANT_LIMITS.idleTimeoutMs);
 
   // Older exchanges are dropped from what the model sees (the facts are resent
   // every time anyway); the signed transcript still keeps the whole chat.
   const context = turns.slice(-(ASSISTANT_LIMITS.historyExchanges * 2 + 1));
 
-  const chunks = providerFor(config)(config, {
-    system,
-    turns: context,
-    maxOutputTokens: ASSISTANT_LIMITS.maxOutputTokens,
-    signal: abort.signal,
-  });
+  // Claim the call against the site allowance once while warming up.
+  const reservePromise = reserveAnswer().catch(logFailure("reserve an answer"));
 
-  let first: IteratorResult<ProviderChunk>;
-  try {
-    // Claim the call against the site allowance while the provider warms up.
-    [first] = await Promise.all([
-      chunks.next(),
-      reserveAnswer().catch(logFailure("reserve an answer")),
-    ]);
-  } catch (error) {
+  let chunks!: AsyncGenerator<ProviderChunk>;
+  let first!: IteratorResult<ProviderChunk>;
+  let activeModel = config.model;
+  let lastError: unknown;
+
+  for (let i = 0; i < config.models.length; i++) {
+    const model = config.models[i];
+    const attemptConfig = { ...config, model };
+    resetWatchdog(ASSISTANT_LIMITS.firstChunkTimeoutMs);
+
+    try {
+      chunks = providerFor(attemptConfig)(attemptConfig, {
+        system,
+        turns: context,
+        maxOutputTokens: ASSISTANT_LIMITS.maxOutputTokens,
+        signal: abort.signal,
+      });
+
+      first = await chunks.next();
+      activeModel = model;
+      lastError = undefined;
+      break;
+    } catch (error) {
+      lastError = error;
+      if (request.signal.aborted) {
+        clearTimeout(watchdog);
+        await reservePromise;
+        return new Response(null, { status: 499 });
+      }
+
+      const isTransient = error instanceof ProviderError && error.isBusy;
+      if (!isTransient) {
+        break; // Fail fast on bad key (401/403) or bad request (400)
+      }
+
+      console.warn(
+        `[assistant] model ${model} busy/unavailable, trying next fallback (${i + 1}/${config.models.length})`,
+      );
+
+      if (i < config.models.length - 1) {
+        await sleep(800 * (i + 1));
+      }
+    }
+  }
+
+  await reservePromise;
+
+  if (lastError !== undefined) {
     clearTimeout(watchdog);
-    if (request.signal.aborted) return new Response(null, { status: 499 });
-    console.error("[assistant] provider request failed", error);
+    console.error("[assistant] all provider models failed", lastError);
 
-    return error instanceof ProviderError && error.isBusy
+    return lastError instanceof ProviderError && lastError.isBusy
       ? fail(503, "busy", "The assistant is busy right now. Please try again in a minute.")
       : fail(502, "unavailable", "The assistant couldn't answer just now. Please try again shortly.");
   }
@@ -472,4 +508,8 @@ function isSameOrigin(request: NextRequest): boolean {
   } catch {
     return false;
   }
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

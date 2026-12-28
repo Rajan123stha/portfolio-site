@@ -45,6 +45,7 @@ export class ProviderError extends Error {
 
   /** Quota or overload — worth telling the visitor to try again shortly. */
   get isBusy(): boolean {
-    return this.status === 429 || this.status === 503;
+    return this.status === 429 || this.status === 503 || this.status === 529 ||
+      this.status === 504;
   }
 }
